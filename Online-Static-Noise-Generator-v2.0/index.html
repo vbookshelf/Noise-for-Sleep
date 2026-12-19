@@ -497,6 +497,58 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); outline-of
 
 
 
+<!-- Live noise generator. Runs on the audio thread and synthesises every sample as it
+     is needed, so the player never repeats itself. Loaded by loadWorklet() below. -->
+<script type="text/x-audio-worklet" id="noiseWorklet">
+registerProcessor('noise-generator', class extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.type = options.processorOptions.type;
+    // Pink filter state
+    this.b0 = this.b1 = this.b2 = this.b3 = this.b4 = this.b5 = this.b6 = 0;
+    // Brown integrator + low-pass state
+    this.last = this.lp1 = this.lp2 = this.lp3 = 0;
+    // Settle the filters for 0.5s so playback doesn't start from silence
+    this.fill(new Float32Array(Math.floor(sampleRate * 0.5)));
+  }
+
+  fill(out) {
+    var i, w, n = out.length;
+    if (this.type === 'pink') {
+      for (i = 0; i < n; i++) {
+        w = Math.random() * 2 - 1;
+        this.b0 = 0.99886 * this.b0 + w * 0.0555179;
+        this.b1 = 0.99332 * this.b1 + w * 0.0750759;
+        this.b2 = 0.96900 * this.b2 + w * 0.1538520;
+        this.b3 = 0.86650 * this.b3 + w * 0.3104856;
+        this.b4 = 0.55000 * this.b4 + w * 0.5329522;
+        this.b5 = -0.7616 * this.b5 - w * 0.0168980;
+        // 0.82 matches the average level of the peak-normalised pink buffer
+        out[i] = (this.b0 + this.b1 + this.b2 + this.b3 + this.b4 + this.b5 + this.b6 + w * 0.5362) * 0.11 * 0.82;
+        this.b6 = w * 0.115926;
+      }
+    } else if (this.type === 'brown') {
+      for (i = 0; i < n; i++) {
+        w = Math.random() * 2 - 1;
+        this.last = (this.last + 0.006 * w) / 1.006;
+        this.lp1 = 0.92 * this.lp1 + 0.08 * this.last * 8;
+        this.lp2 = 0.92 * this.lp2 + 0.08 * this.lp1;
+        this.lp3 = 0.92 * this.lp3 + 0.08 * this.lp2;
+        // 0.67 matches the average level of the peak-normalised brown buffer
+        out[i] = this.lp3 * 0.67;
+      }
+    } else {
+      for (i = 0; i < n; i++) out[i] = Math.random() * 2 - 1;
+    }
+  }
+
+  process(inputs, outputs) {
+    this.fill(outputs[0][0]);
+    return true;
+  }
+});
+</script>
+
 <script>
 (function () {
   var audioCtx, gainNode, sourceNode;
@@ -627,44 +679,46 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); outline-of
     return brownBuf;
   }
 
-  function buildNoiseSource(type) {
+  // Registers the live generator with the given context. Resolves to false where
+  // AudioWorklet is unavailable (old browsers, plain http), so playback can fall
+  // back to looped buffers.
+  function loadWorklet(ctx) {
+    if (!ctx.audioWorklet || !window.AudioWorkletNode) return Promise.resolve(false);
+    var code = document.getElementById('noiseWorklet').textContent;
+    // A data: URL, because browsers refuse blob: worklets when index.html is opened from disk
+    var url  = 'data:text/javascript;charset=utf-8,' + encodeURIComponent(code);
+    return ctx.audioWorklet.addModule(url).then(function () {
+      return true;
+    }, function (err) {
+      console.warn('AudioWorklet unavailable, using looped buffers:', err);
+      return false;
+    });
+  }
+
+  // Raw 'white', 'pink' or 'brown' source: endless if live, otherwise a looped buffer.
+  function makeSource(type, live) {
+    if (live) {
+      return new AudioWorkletNode(audioCtx, 'noise-generator', {
+        numberOfInputs: 0,
+        outputChannelCount: [1],
+        processorOptions: { type: type }
+      });
+    }
     var src = audioCtx.createBufferSource();
+    src.buffer = buildBuffer(type);
+    src.loop = true;
+    src.start();
+    return src;
+  }
+
+  function buildNoiseSource(type, live) {
+    var src;
     extraNodes = [];
 
     if (type === 'grey') {
       // Grey noise = pink-filtered noise shaped to equal perceived loudness (ITU-R 468 curve).
-      // Seamless looping: same linear-detrend technique as brown noise — subtracts a ramp so
-      // the first and last samples are identical, giving zero discontinuity at the loop join.
-      // 120-second buffer means the loop repeats every ~2 minutes: completely inaudible.
-      var greyRate = audioCtx.sampleRate;
-      var greyLen  = greyRate * 120; // 120-second buffer — loop join inaudible in practice
-      var greyRaw  = new Float32Array(greyLen);
-
-      // Generate pink-filtered white noise into greyRaw
-      // (pink filter gives a perceptually flatter base than raw white before EQ shaping)
-      var gb0=0,gb1=0,gb2=0,gb3=0,gb4=0,gb5=0,gb6=0, gw;
-      for (var gi = 0; gi < greyLen; gi++) {
-        gw = Math.random() * 2 - 1;
-        gb0=0.99886*gb0+gw*0.0555179; gb1=0.99332*gb1+gw*0.0750759;
-        gb2=0.96900*gb2+gw*0.1538520; gb3=0.86650*gb3+gw*0.3104856;
-        gb4=0.55000*gb4+gw*0.5329522; gb5=-0.7616*gb5-gw*0.0168980;
-        greyRaw[gi] = (gb0+gb1+gb2+gb3+gb4+gb5+gb6+gw*0.5362)*0.11;
-        gb6 = gw*0.115926;
-      }
-
-      // Linear detrend: subtract a ramp so greyRaw[0] === greyRaw[greyLen-1].
-      // This makes the loop join sample-perfect — no click, no crossfade needed.
-      var greySlope = (greyRaw[greyLen - 1] - greyRaw[0]) / greyLen;
-      for (var gj = 0; gj < greyLen; gj++) greyRaw[gj] -= greySlope * gj;
-
-      // Copy into AudioBuffer and peak-normalise
-      var greyBuf = audioCtx.createBuffer(1, greyLen, greyRate);
-      var gd = greyBuf.getChannelData(0);
-      var gPeak = 0;
-      for (var gk = 0; gk < greyLen; gk++) { gd[gk] = greyRaw[gk]; if (Math.abs(greyRaw[gk]) > gPeak) gPeak = Math.abs(greyRaw[gk]); }
-      if (gPeak > 0) for (var gl = 0; gl < greyLen; gl++) gd[gl] = gd[gl] / gPeak * 0.85;
-
-      src.buffer = greyBuf; src.loop = true;
+      // Pink noise gives a perceptually flatter base than raw white before EQ shaping.
+      src = makeSource('pink', live);
 
       // Perceptual EQ shaping: cut harsh mids, lift lows and air
       var midCut   = audioCtx.createBiquadFilter(); midCut.type = 'peaking';   midCut.frequency.value = 2000; midCut.gain.value = -10; midCut.Q.value = 0.7;
@@ -677,7 +731,7 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); outline-of
     }
 
     if (type === 'green') {
-      src.buffer = buildBuffer('pink'); src.loop = true;
+      src = makeSource('pink', live);
       var bp = audioCtx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 500; bp.Q.value = 0.6;
       var outG = audioCtx.createGain(); outG.gain.value = 3.0;
       src.connect(bp); bp.connect(outG);
@@ -686,7 +740,7 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); outline-of
     }
 
     if (type === 'ocean') {
-      src.buffer = buildBuffer('brown'); src.loop = true;
+      src = makeSource('brown', live);
       var lp = audioCtx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 400; lp.Q.value = 0.8;
       var lfo = audioCtx.createOscillator(); lfo.type = 'sine'; lfo.frequency.value = 0.12;
       var lfoGain = audioCtx.createGain(); lfoGain.gain.value = 0.5;
@@ -709,33 +763,38 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); outline-of
       var humMix = audioCtx.createGain(); humMix.gain.value = 0.95;
       breathLfo.connect(breathDepth); breathDepth.connect(humMix.gain); breathLfo.start();
       h1g.connect(humMix); h2g.connect(humMix); h3g.connect(humMix);
-      var airSrc = audioCtx.createBufferSource(); airSrc.buffer = buildBuffer('pink'); airSrc.loop = true;
+      src = makeSource('pink', live);
       var airBp = audioCtx.createBiquadFilter(); airBp.type = 'bandpass'; airBp.frequency.value = 240; airBp.Q.value = 0.5;
       var airLp = audioCtx.createBiquadFilter(); airLp.type = 'lowpass'; airLp.frequency.value = 700; airLp.Q.value = 0.5;
       var airGain = audioCtx.createGain(); airGain.gain.value = 0.9;
-      airSrc.connect(airBp); airBp.connect(airLp); airLp.connect(airGain); airSrc.start();
+      src.connect(airBp); airBp.connect(airLp); airLp.connect(airGain);
       var mixGain = audioCtx.createGain(); mixGain.gain.value = 1.5;
       humMix.connect(mixGain); airGain.connect(mixGain);
-      src.buffer = buildBuffer('brown'); src.loop = true;
-      extraNodes = [h1, h1g, h2, h2g, h3, h3g, breathLfo, breathDepth, humMix, airSrc, airBp, airLp, airGain, mixGain];
+      extraNodes = [h1, h1g, h2, h2g, h3, h3g, breathLfo, breathDepth, humMix, airBp, airLp, airGain, mixGain];
       return { entry: src, exit: mixGain };
     }
 
-    src.buffer = buildBuffer(type);
-    src.loop = true;
+    src = makeSource(type, live);
     return { entry: src, exit: src };
   }
 
   function startNoise() {
-    audioCtx     = new (window.AudioContext || window.webkitAudioContext)();
-    gainNode     = audioCtx.createGain();
-    gainNode.gain.value = volSlider.value / 100;
+    // Create and resume the context inside the click handler: iOS requires a user gesture
+    var ctx = audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    ctx.resume().catch(function(err) {
+      console.warn('Failed to resume AudioContext:', err);
+    });
 
-    var chain = buildNoiseSource(noiseType);
-    sourceNode = chain.entry;
-    chain.exit.connect(gainNode);
-    gainNode.connect(audioCtx.destination);
-    sourceNode.start();
+    loadWorklet(ctx).then(function (live) {
+      if (audioCtx !== ctx) return; // stopped or switched while loading
+      gainNode = audioCtx.createGain();
+      gainNode.gain.value = volSlider.value / 100;
+
+      var chain = buildNoiseSource(noiseType, live);
+      sourceNode = chain.entry;
+      chain.exit.connect(gainNode);
+      gainNode.connect(audioCtx.destination);
+    });
 
     // Trigger silent audio to signal active media playback to iOS/Android OS
     silentAudio.play().catch(function(err) {
@@ -744,7 +803,7 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); outline-of
   }
 
   function stopNoise() {
-    if (sourceNode)   { try { sourceNode.stop(); } catch(e){} sourceNode = null; }
+    if (sourceNode)   { try { sourceNode.disconnect(); if (sourceNode.stop) sourceNode.stop(); } catch(e){} sourceNode = null; }
     extraNodes.forEach(function(n) { try { n.disconnect(); if (n.stop) n.stop(); } catch(e){} });
     extraNodes = [];
     if (gainNode)     { gainNode.disconnect();     gainNode = null; }
